@@ -71,6 +71,9 @@ public final class RedisKeyUtil {
 
     // ==================== 数据缓存 ====================
 
+    /** 当日访问统计仅保留最新一份，每小时覆盖。 */
+    public static final String ACCESS_TODAY = "Access:Today:v2";
+
     /** 干员标签数据缓存 key：Tag:OperatorData */
     private static final String KEY_OPERATOR_DATA_TAG = "Tag:OperatorData";
 
