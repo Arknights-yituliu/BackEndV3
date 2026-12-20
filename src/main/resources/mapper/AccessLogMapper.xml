@@ -3,42 +3,101 @@
         "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.lhs.mapper.admin.AccessLogMapper">
 
-    <!-- 统计指定时间范围内的页面浏览量(PV) -->
-    <select id="countPageViews" resultType="java.lang.Long">
-        <![CDATA[
-            SELECT COUNT(*)
-            FROM access_log
-            WHERE access_time >= #{startTime}
-              AND access_time < #{endTime}
-        ]]>
+    <!-- 每个原始日志和统计表子查询独立应用筛选。 -->
+    <sql id="siteFilter">
+        <if test="!scope.domainIds.isEmpty()">
+            AND domain_id IN
+            <foreach collection="scope.domainIds" item="id" open="(" separator="," close=")">#{id}</foreach>
+        </if>
+    </sql>
+
+    <!-- 明细只用于填充今天的缓存，额外限制为服务端传入结束时间所在的自然日。 -->
+    <sql id="todayRange">
+        access_time >= DATE(#{end}) AND access_time >= #{start} AND access_time &lt; #{end}
+        <include refid="siteFilter"/>
+    </sql>
+    <sql id="validIp">CASE WHEN LOWER(TRIM(ip)) NOT IN ('', 'unknown') THEN LOWER(TRIM(ip)) END</sql>
+
+    <select id="countUniqueVisitors" resultType="long">
+        SELECT COUNT(DISTINCT <include refid="validIp"/>) FROM access_log WHERE <include refid="todayRange"/>
+    </select>
+    <select id="hourly" resultType="com.lhs.entity.vo.dev.AccessReport$Hour">
+        SELECT DATE(access_time), HOUR(access_time), COUNT(*) FROM access_log
+        WHERE <include refid="todayRange"/>
+        GROUP BY DATE(access_time), HOUR(access_time) ORDER BY DATE(access_time), HOUR(access_time)
+    </select>
+    <select id="todayPages" resultType="com.lhs.entity.vo.dev.AccessReport$Page">
+        SELECT COALESCE(url, 'Empty') AS page_url, COUNT(*) AS pv,
+               COUNT(DISTINCT <include refid="validIp"/>), 0
+        FROM access_log WHERE <include refid="todayRange"/>
+        GROUP BY page_url ORDER BY pv DESC, page_url LIMIT #{limit}
+    </select>
+    <select id="todayDistribution" resultType="com.lhs.entity.vo.dev.AccessReport$Bucket">
+        SELECT COALESCE(NULLIF(TRIM(
+            <choose>
+                <when test="dimension == 'device'">device</when>
+                <when test="dimension == 'browser'">browser</when>
+                <when test="dimension == 'os'">os</when>
+                <otherwise>region</otherwise>
+            </choose>
+        ), ''), 'Unknown') AS label, COUNT(*) FROM access_log
+        WHERE <include refid="todayRange"/>
+        GROUP BY label LIMIT 1025
     </select>
 
-    <!-- 统计指定时间范围内的独立访客数(UV) -->
-    <select id="countUniqueVisitors" resultType="java.lang.Long">
-        <![CDATA[
-            SELECT COUNT(DISTINCT ip)
-            FROM access_log
-            WHERE access_time >= #{startTime}
-              AND access_time < #{endTime}
-        ]]>
+    <sql id="published">
+        stat_day IN (SELECT stat_day FROM access_stats_task WHERE task_type='DAY' AND status='SUCCESS')
+        <include refid="siteFilter"/>
+    </sql>
+    <sql id="completeRange">
+        stat_day >= #{start} AND stat_day &lt; #{end} AND <include refid="published"/>
+    </sql>
+    <select id="history" resultType="com.lhs.entity.vo.dev.AccessReport$History">
+        SELECT COALESCE(SUM(pv), 0), COALESCE(MAX(pv), 0) FROM (
+            SELECT stat_day, SUM(pv) AS pv FROM access_stats_daily
+            WHERE stat_day &lt; #{today} AND <include refid="published"/> GROUP BY stat_day
+        ) daily
     </select>
-
-    <!--
-        按URL分组统计指定时间范围内各URL的访问量。
-        url 在入库时已去除查询参数与结尾斜杠、保留协议与域名（AccessService#normalizeUrlForStore），
-        因此这里可以直接 GROUP BY url：函数包裹列会让 idx_url 失效，也会强制走临时表。
-        排序与条数一并下推，避免把当天全部 URL 拉进内存再排序（URL 由客户端上报，基数不可控）。
-    -->
-    <select id="countByUrl" resultType="com.lhs.entity.dto.UrlCountDTO">
-        <![CDATA[
-            SELECT url AS url, COUNT(*) AS count
-            FROM access_log
-            WHERE access_time >= #{startTime}
-              AND access_time < #{endTime}
-            GROUP BY url
-            ORDER BY COUNT(*) DESC
-            LIMIT #{limit}
-        ]]>
+    <select id="completedDays" resultType="java.time.LocalDate">
+        SELECT stat_day FROM access_stats_task
+        WHERE task_type='DAY' AND status='SUCCESS' AND stat_day >= #{start} AND stat_day &lt; #{end}
     </select>
-
+    <select id="completedDaily" resultType="com.lhs.entity.vo.dev.AccessReport$Daily">
+        SELECT stat_day, SUM(pv), CASE WHEN COUNT(*)=1 THEN MAX(unique_ip) END
+        FROM access_stats_daily WHERE <include refid="completeRange"/>
+        GROUP BY stat_day ORDER BY stat_day
+    </select>
+    <select id="completedHours" resultType="com.lhs.entity.vo.dev.AccessReport$Hour">
+        SELECT stat_day, stat_hour, SUM(pv) FROM access_stats_hourly
+        WHERE <include refid="completeRange"/>
+        GROUP BY stat_day, stat_hour ORDER BY stat_day, stat_hour
+    </select>
+    <!-- 没有成功记录时返回 null，已有汇总但无流量返回 0。 -->
+    <select id="throughHour" resultType="java.lang.Long">
+        SELECT COALESCE((SELECT SUM(pv) FROM access_stats_hourly
+            WHERE stat_day=#{day} AND stat_hour &lt; #{hour} <include refid="siteFilter"/>), 0)
+        FROM access_stats_task WHERE task_type='DAY' AND stat_day=#{day} AND status='SUCCESS'
+    </select>
+    <select id="distribution" resultType="com.lhs.entity.vo.dev.AccessReport$Bucket">
+        SELECT dimension_value, SUM(pv) FROM access_stats_dimension_daily
+        WHERE dimension_type=#{dimension} AND <include refid="completeRange"/>
+        GROUP BY dimension_value
+    </select>
+    <!-- 本期历史部分与上期按 URL 聚合。只有单日、单条归属时才能直接取独立 IP。 -->
+    <select id="pages" resultType="com.lhs.entity.vo.dev.AccessReport$Page"
+            resultSetType="FORWARD_ONLY" fetchSize="-2147483648">
+        SELECT url, SUM(CASE WHEN stat_day >= #{start} THEN pv ELSE 0 END),
+               CASE WHEN SUM(CASE WHEN stat_day >= #{start} THEN 1 ELSE 0 END)=1
+                    THEN MAX(CASE WHEN stat_day >= #{start} THEN unique_ip END) END,
+               SUM(CASE WHEN stat_day &lt; #{start} THEN pv ELSE 0 END)
+        FROM access_stats_page_daily
+        WHERE stat_day >= #{previousStart} AND stat_day &lt; #{end} AND <include refid="published"/>
+        GROUP BY url
+    </select>
+    <select id="urlDays" resultType="com.lhs.entity.vo.dev.AccessReport$UrlDay">
+        SELECT url, stat_day, SUM(pv) FROM access_stats_page_daily
+        WHERE <include refid="completeRange"/> AND url IN
+        <foreach collection="urls" item="url" open="(" separator="," close=")">#{url}</foreach>
+        GROUP BY url, stat_day
+    </select>
 </mapper>

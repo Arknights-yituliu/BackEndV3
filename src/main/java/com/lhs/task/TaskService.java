@@ -1,6 +1,5 @@
 package com.lhs.task;
 
-import com.lhs.service.admin.AccessService;
 import com.lhs.service.maa.RecruitTagUploadService;
 import com.lhs.service.survey.OperatorCarryRateService;
 import com.lhs.service.material.*;
@@ -24,7 +23,6 @@ public class TaskService {
     private final UserSessionService userSessionService;
     private final BindService bindService;
 
-    private final AccessService accessService;
 
     private final StageDropHourStatisticsService stageDropHourStatisticsService;
 
@@ -38,7 +36,6 @@ public class TaskService {
             QuestionnaireService questionnaireService,
             UserSessionService userSessionService,
             BindService bindService,
-            AccessService accessService,
             StageDropHourStatisticsService stageDropHourStatisticsService,
             RecycleDropDailyStatisticsService recycleDropDailyStatisticsService) {
         this.stageDropHourStatisticsService = stageDropHourStatisticsService;
@@ -51,7 +48,6 @@ public class TaskService {
         this.questionnaireService = questionnaireService;
         this.userSessionService = userSessionService;
         this.bindService = bindService;
-        this.accessService = accessService;
     }
 
     // 每天执行一次的任务
@@ -109,51 +105,6 @@ public class TaskService {
     @Scheduled(cron = "0 40 4 * * ?")
     public void deleteExpireRecycleDropStatistics() {
         recycleDropDailyStatisticsService.deleteExpireStatistics();
-    }
-
-    /**
-     * 统计上一个完整小时的访问量并写入预聚合表
-     * 每小时执行 3 次（每 20 分钟一次），重复执行幂等，供 /access-log/hourly 接口直接读取
-     */
-    @Scheduled(cron = "0 0/20 * * * ?")
-    public void statisticsLastHourAccessVisits() {
-        accessService.statisticsLastHour();
-    }
-
-    /**
-     * 删除 access_log_hourly_stats 表中已过期的统计数据
-     * 每天凌晨执行一次，清理重跑后遗留的 EXPIRE 记录
-     */
-    @Scheduled(cron = "0 20 4 * * ?")
-    public void deleteExpireAccessHourlyStats() {
-        accessService.deleteExpireHourlyStats();
-    }
-
-    /**
-     * 统计昨天的每个URL访问量并写入预聚合表
-     * 一天执行 3 次（0:30、8:30、16:30），重复执行幂等，供 /access-log/url/daily 接口直接读取
-     */
-    @Scheduled(cron = "0 0 0/8 * * ?")
-    public void statisticsYesterdayUrlDailyVisits() {
-        accessService.statisticsYesterdayUrlDailyVisits();
-    }
-
-    /**
-     * 统计今天的每个URL访问量并写入预聚合表
-     * 每 30 分钟执行一次，反复重跑刷新今天的最新数据，供 /access-log/url/daily 接口直接读取
-     */
-    @Scheduled(cron = "0 0/30 * * * ?")
-    public void statisticsTodayUrlDailyVisits() {
-        accessService.statisticsTodayUrlDailyVisits();
-    }
-
-    /**
-     * 删除 access_log_url_daily_stats 表中已过期的统计数据
-     * 每天凌晨执行一次，清理重跑后遗留的 EXPIRE 记录
-     */
-    @Scheduled(cron = "0 25 4 * * ?")
-    public void deleteExpireAccessUrlDailyStats() {
-        accessService.deleteExpireUrlDailyStats();
     }
 
     /**

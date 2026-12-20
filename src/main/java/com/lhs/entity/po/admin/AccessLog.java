@@ -14,6 +14,8 @@ public class AccessLog {
     @TableId
     private Long id;
     private String url;
+    private String siteHost;
+    private Long domainId;
     private String ip;
     private String region;
     private String referer;
@@ -40,6 +42,18 @@ public class AccessLog {
 
     public void setUrl(String url) {
         this.url = url;
+    }
+
+    public Long getDomainId() { return domainId; }
+
+    public void setDomainId(Long domainId) { this.domainId = domainId; }
+
+    public String getSiteHost() {
+        return siteHost;
+    }
+
+    public void setSiteHost(String siteHost) {
+        this.siteHost = siteHost;
     }
 
     public String getIp() {

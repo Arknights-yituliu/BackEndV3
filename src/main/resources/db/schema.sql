@@ -375,6 +375,8 @@ CREATE TABLE IF NOT EXISTS `riic_schedule` (
 CREATE TABLE IF NOT EXISTS `access_log` (
   `id` bigint NOT NULL COMMENT '主键，雪花ID',
   `url` varchar(500) DEFAULT NULL COMMENT '访问URL',
+  `domain_id` int unsigned DEFAULT NULL COMMENT 'NULL 待回填，0 其他域名',
+  `site_host` varchar(253) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL COMMENT '访问页面主机名',
   `ip` varchar(50) DEFAULT NULL COMMENT '访问IP',
   `region` varchar(100) DEFAULT NULL COMMENT 'IP归属地',
   `referer` varchar(500) DEFAULT NULL COMMENT '来源页面',
@@ -384,61 +386,81 @@ CREATE TABLE IF NOT EXISTS `access_log` (
   `user_agent` text COMMENT 'User-Agent',
   `access_time` datetime DEFAULT NULL COMMENT '访问时间',
   PRIMARY KEY (`id`),
-  KEY `idx_access_time` (`access_time`),
+  KEY `idx_domain_time_ip` (`domain_id`, `access_time`, `ip`),
+  KEY `idx_domain_ip_time` (`domain_id`, `ip`, `access_time`),
+  KEY `idx_access_time_ip` (`access_time`, `ip`),
+  KEY `idx_ip_access_time` (`ip`, `access_time`),
   KEY `idx_url` (`url`(100))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='访问日志明细表';
 
--- 每小时访问量统计表（重跑生成新 task_id，旧记录置为 EXPIRE）
-CREATE TABLE IF NOT EXISTS `access_log_hourly_stats` (
-  `id` bigint NOT NULL COMMENT '主键，雪花ID',
-  `stat_hour` datetime NOT NULL COMMENT '统计的小时（整点）',
-  `visit_count` bigint NOT NULL DEFAULT 0 COMMENT '该小时总访问量',
-  `task_id` bigint NOT NULL COMMENT '统计任务ID',
-  `record_code` int NOT NULL DEFAULT 1 COMMENT '记录状态：1=展示，-1=过期',
-  `create_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-  PRIMARY KEY (`id`),
-  KEY `idx_stat_hour_code` (`stat_hour`, `record_code`),
-  KEY `idx_task_id` (`task_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='每小时访问量统计表';
+-- domain_id 为 0 表示其他域名（缺省），NULL 仅表示旧日志尚未分配域名。
+CREATE TABLE IF NOT EXISTS access_domain (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  domain VARCHAR(253) NOT NULL COMMENT '域名；id=0 为缺省其他域名',
+  first_seen DATETIME NOT NULL,
+  last_seen DATETIME NOT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_domain (domain)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 小时访问量统计任务记录表
-CREATE TABLE IF NOT EXISTS `access_log_hourly_stats_task` (
-  `id` bigint NOT NULL COMMENT '主键，雪花ID',
-  `stat_hour` datetime NOT NULL COMMENT '统计的小时（整点）',
-  `task_id` bigint NOT NULL COMMENT '该小时当前有效的任务ID',
-  `data_count` bigint NOT NULL DEFAULT 0 COMMENT '该小时访问量',
-  `create_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '首次创建时间',
-  `update_time` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近一次重新统计时间',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_stat_hour` (`stat_hour`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='小时访问量统计任务记录表';
+-- 缺省域名行（id=0）：非 *.yituliu.cn 的访问统一归入该行
+SET @saved_sql_mode = @@sql_mode;
+SET sql_mode = IF(@@sql_mode = '', 'NO_AUTO_VALUE_ON_ZERO', CONCAT(@@sql_mode, ',NO_AUTO_VALUE_ON_ZERO'));
+INSERT INTO access_domain (id, domain, first_seen, last_seen) VALUES (0, '其他域名', NOW(), NOW())
+ON DUPLICATE KEY UPDATE domain = '其他域名';
+SET sql_mode = @saved_sql_mode;
 
--- 每个URL每日访问量统计表
-CREATE TABLE IF NOT EXISTS `access_log_url_daily_stats` (
-  `id` bigint NOT NULL COMMENT '主键，雪花ID',
-  `url` varchar(500) DEFAULT NULL COMMENT 'URL（已去除结尾斜杠）',
-  `stat_day` datetime NOT NULL COMMENT '统计日期（当天 00:00:00）',
-  `visit_count` bigint NOT NULL DEFAULT 0 COMMENT '该URL当天访问量',
-  `task_id` bigint NOT NULL COMMENT '统计任务ID',
-  `record_code` int NOT NULL DEFAULT 1 COMMENT '记录状态：1=展示，-1=过期',
-  `create_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-  PRIMARY KEY (`id`),
-  KEY `idx_stat_day_code` (`stat_day`, `record_code`),
-  KEY `idx_task_id` (`task_id`),
-  KEY `idx_url` (`url`(100))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='每个URL每日访问量统计表';
+CREATE TABLE IF NOT EXISTS access_stats_hourly (
+  stat_day DATE NOT NULL,
+  stat_hour TINYINT UNSIGNED NOT NULL,
+  domain_id INT UNSIGNED NOT NULL,
+  pv BIGINT NOT NULL,
+  unique_ip BIGINT NOT NULL,
+  PRIMARY KEY (stat_day, stat_hour, domain_id),
+  KEY idx_domain_day (domain_id, stat_day)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- URL每日访问量统计任务记录表
-CREATE TABLE IF NOT EXISTS `access_log_url_daily_stats_task` (
-  `id` bigint NOT NULL COMMENT '主键，雪花ID',
-  `stat_day` datetime NOT NULL COMMENT '统计日期（当天 00:00:00）',
-  `task_id` bigint NOT NULL COMMENT '该日当前有效的任务ID',
-  `data_count` bigint NOT NULL DEFAULT 0 COMMENT '该日统计的URL数量',
-  `create_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '首次创建时间',
-  `update_time` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近一次重新统计时间',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_stat_day` (`stat_day`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='URL每日访问量统计任务记录表';
+CREATE TABLE IF NOT EXISTS access_stats_daily (
+  stat_day DATE NOT NULL,
+  domain_id INT UNSIGNED NOT NULL,
+  pv BIGINT NOT NULL,
+  unique_ip BIGINT NOT NULL,
+  PRIMARY KEY (stat_day, domain_id),
+  KEY idx_domain_day (domain_id, stat_day)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS access_stats_dimension_daily (
+  stat_day DATE NOT NULL,
+  domain_id INT UNSIGNED NOT NULL,
+  dimension_type VARCHAR(20) NOT NULL,
+  dimension_value VARCHAR(100) NOT NULL,
+  pv BIGINT NOT NULL,
+  PRIMARY KEY (stat_day, domain_id, dimension_type, dimension_value),
+  KEY idx_type_domain_day (dimension_type, domain_id, stat_day)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE IF NOT EXISTS access_stats_page_daily (
+  stat_day DATE NOT NULL,
+  domain_id INT UNSIGNED NOT NULL,
+  url VARCHAR(500) NOT NULL,
+  pv BIGINT NOT NULL,
+  unique_ip BIGINT NOT NULL,
+  PRIMARY KEY (stat_day, domain_id, url),
+  KEY idx_domain_day (domain_id, stat_day)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- 按自然日记录汇总状态，报表仅复用已成功的完整日期。
+CREATE TABLE IF NOT EXISTS access_stats_task (
+  task_type VARCHAR(16) NOT NULL,
+  stat_day DATE NOT NULL,
+  status VARCHAR(16) NOT NULL,
+  attempts INT NOT NULL DEFAULT 0,
+  started_at DATETIME DEFAULT NULL,
+  finished_at DATETIME DEFAULT NULL,
+  data_count BIGINT NOT NULL DEFAULT 0,
+  error_message VARCHAR(255) DEFAULT NULL,
+  PRIMARY KEY (task_type, stat_day)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 /* ============================================================
  * 八、运维日志
