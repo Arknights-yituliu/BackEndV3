@@ -21,7 +21,7 @@ public class AccessStatsTask {
     private static final Logger log = LoggerFactory.getLogger(AccessStatsTask.class);
     private static final String RANGE = " FROM access_log WHERE access_time >= ? AND access_time < ? ";
     private static final String VALID_IP = "CASE WHEN LOWER(TRIM(ip)) NOT IN ('','unknown') THEN LOWER(TRIM(ip)) END";
-    private static final String COUNTS = ", COUNT(*), COUNT(DISTINCT " + VALID_IP + ")";
+    static final String COUNTS = ", COUNT(*), COUNT(DISTINCT " + VALID_IP + ")";
     private static final List<String> TABLES = List.of("access_stats_daily", "access_stats_hourly",
             "access_stats_dimension_daily", "access_stats_page_daily");
     private final JdbcTemplate jdbc;
@@ -80,13 +80,14 @@ public class AccessStatsTask {
             try {
                 var hosts = assignDomains(day);
                 long pv = aggregate(day);
+                long ips = aggregateGlobal(jdbc, day, pv);
                 // 最后更新已有域名的时间，减少占用热门域名行锁的时间。
                 hosts.forEach((host, seen) -> jdbc.update("""
                         UPDATE access_domain SET first_seen=LEAST(first_seen, ?), last_seen=GREATEST(last_seen, ?)
                         WHERE id=?
                         """, seen.first, seen.last, seen.id));
                 finish(day, now, pv, null);
-                log.info("访问统计汇总日期 {}，PV={}", day, pv);
+                log.info("访问统计汇总日期 {}，PV={}，全站独立 IP={}", day, pv, ips);
             } catch (RuntimeException ex) {
                 status.rollbackToSavepoint(checkpoint);
                 log.error("访问统计汇总 {} 失败，请手动补算", day, ex);
@@ -141,6 +142,27 @@ public class AccessStatsTask {
                         args.toArray());
             });
         }
+    }
+
+    /** 与域名汇总共用单日事务。24 表示整天，不能将各小时或各域名的独立 IP 数相加。 */
+    static long aggregateGlobal(JdbcTemplate jdbc, LocalDate day, long expectedPv) {
+        LocalDateTime from = day.atStartOfDay(), to = from.plusDays(1);
+        String insert = "INSERT INTO access_stats_global (stat_day, stat_hour, pv, unique_ip) SELECT ?, ";
+        jdbc.update("DELETE FROM access_stats_global WHERE stat_day=?", day);
+        jdbc.update(insert + "24" + COUNTS + RANGE, day, from, to);
+        long ips = jdbc.queryForObject("SELECT pv, unique_ip FROM access_stats_global WHERE stat_day=? AND stat_hour=24",
+                (rs, n) -> {
+                    long actualPv = rs.getLong(1);
+                    if (actualPv != expectedPv) {
+                        throw new IllegalStateException(day + " 明细 PV=" + actualPv + " 与域名汇总 PV=" + expectedPv
+                                + " 不一致，请检查原始日志是否完整");
+                    }
+                    return rs.getLong(2);
+                }, day);
+        if (expectedPv > 0) {
+            jdbc.update(insert + "HOUR(access_time)" + COUNTS + RANGE + "GROUP BY HOUR(access_time)", day, from, to);
+        }
+        return ips;
     }
 
     private long aggregate(LocalDate day) {

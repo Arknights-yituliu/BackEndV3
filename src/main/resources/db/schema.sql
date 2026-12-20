@@ -387,10 +387,7 @@ CREATE TABLE IF NOT EXISTS `access_log` (
   `access_time` datetime DEFAULT NULL COMMENT '访问时间',
   PRIMARY KEY (`id`),
   KEY `idx_domain_time_ip` (`domain_id`, `access_time`, `ip`),
-  KEY `idx_domain_ip_time` (`domain_id`, `ip`, `access_time`),
-  KEY `idx_access_time_ip` (`access_time`, `ip`),
-  KEY `idx_ip_access_time` (`ip`, `access_time`),
-  KEY `idx_url` (`url`(100))
+  KEY `idx_access_time_ip` (`access_time`, `ip`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='访问日志明细表';
 
 -- domain_id 为 0 表示其他域名（缺省），NULL 仅表示旧日志尚未分配域名。
@@ -418,6 +415,15 @@ CREATE TABLE IF NOT EXISTS access_stats_hourly (
   unique_ip BIGINT NOT NULL,
   PRIMARY KEY (stat_day, stat_hour, domain_id),
   KEY idx_domain_day (domain_id, stat_day)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 全站跨域名去重。0~23 为小时，24 为整天（同一 IP 跨小时也只计一次）。
+CREATE TABLE IF NOT EXISTS access_stats_global (
+  stat_day DATE NOT NULL,
+  stat_hour TINYINT UNSIGNED NOT NULL,
+  pv BIGINT NOT NULL,
+  unique_ip BIGINT NOT NULL,
+  PRIMARY KEY (stat_day, stat_hour)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS access_stats_daily (

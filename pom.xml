@@ -186,6 +186,7 @@
                         <exclude>**/*$*</exclude>
                         <exclude>**/AccessLogCopy1MergeTest.java</exclude>
                         <exclude>**/AccessStatsBackfillTest.java</exclude>
+                        <exclude>**/AccessStatsBackfill1Test.java</exclude>
                     </excludes>
                 </configuration>
             </plugin>

@@ -11,7 +11,7 @@ public final class AccessReport {
 
     public record Daily(LocalDate day, long pv, Long ips) {}
     public record UrlDay(String url, LocalDate day, long pv) {}
-    public record Hour(LocalDate day, int hour, long pv) {}
+    public record Hour(LocalDate day, int hour, long pv, Long ips) {}
     public record Overview(List<Daily> days, List<Hour> hours, List<LocalDate> missingDays, LocalDateTime asOf) {}
     public record History(long pv, long peak) {}
     public record Live(LocalDateTime asOf, Long todayPv, Long todayIps, Long activeIps,

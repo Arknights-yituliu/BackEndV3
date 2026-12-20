@@ -22,7 +22,7 @@
         SELECT COUNT(DISTINCT <include refid="validIp"/>) FROM access_log WHERE <include refid="todayRange"/>
     </select>
     <select id="hourly" resultType="com.lhs.entity.vo.dev.AccessReport$Hour">
-        SELECT DATE(access_time), HOUR(access_time), COUNT(*) FROM access_log
+        SELECT DATE(access_time), HOUR(access_time), COUNT(*), COUNT(DISTINCT <include refid="validIp"/>) FROM access_log
         WHERE <include refid="todayRange"/>
         GROUP BY DATE(access_time), HOUR(access_time) ORDER BY DATE(access_time), HOUR(access_time)
     </select>
@@ -62,15 +62,24 @@
         SELECT stat_day FROM access_stats_task
         WHERE task_type='DAY' AND status='SUCCESS' AND stat_day >= #{start} AND stat_day &lt; #{end}
     </select>
+    <!-- 每条域名汇总的 PV 都大于零。筛选后仍覆盖全部流量时，才可使用全站去重结果。 -->
     <select id="completedDaily" resultType="com.lhs.entity.vo.dev.AccessReport$Daily">
-        SELECT stat_day, SUM(pv), CASE WHEN COUNT(*)=1 THEN MAX(unique_ip) END
-        FROM access_stats_daily WHERE <include refid="completeRange"/>
-        GROUP BY stat_day ORDER BY stat_day
+        SELECT d.stat_day, d.pv, COALESCE(d.ips, g.unique_ip) AS ips
+        FROM (
+            SELECT stat_day, SUM(pv) AS pv, CASE WHEN COUNT(*)=1 THEN MAX(unique_ip) END AS ips
+            FROM access_stats_daily WHERE <include refid="completeRange"/>
+            GROUP BY stat_day
+        ) d LEFT JOIN access_stats_global g ON g.stat_day=d.stat_day AND g.stat_hour=24 AND g.pv=d.pv
+        ORDER BY d.stat_day
     </select>
     <select id="completedHours" resultType="com.lhs.entity.vo.dev.AccessReport$Hour">
-        SELECT stat_day, stat_hour, SUM(pv) FROM access_stats_hourly
-        WHERE <include refid="completeRange"/>
-        GROUP BY stat_day, stat_hour ORDER BY stat_day, stat_hour
+        SELECT h.stat_day, h.stat_hour, h.pv, COALESCE(h.ips, g.unique_ip) AS ips
+        FROM (
+            SELECT stat_day, stat_hour, SUM(pv) AS pv, CASE WHEN COUNT(*)=1 THEN MAX(unique_ip) END AS ips
+            FROM access_stats_hourly WHERE <include refid="completeRange"/>
+            GROUP BY stat_day, stat_hour
+        ) h LEFT JOIN access_stats_global g ON g.stat_day=h.stat_day AND g.stat_hour=h.stat_hour AND g.pv=h.pv
+        ORDER BY h.stat_day, h.stat_hour
     </select>
     <!-- 没有成功记录时返回 null，已有汇总但无流量返回 0。 -->
     <select id="throughHour" resultType="java.lang.Long">

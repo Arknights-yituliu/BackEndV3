@@ -22,12 +22,12 @@ import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 
+import static com.lhs.service.admin.AccessStatsTask.COUNTS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
@@ -40,28 +40,28 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
  * 避免 OOM。
  *
  * <p>统计口径与 {@link AccessStatsTask#aggregate} 保持一致：
- * access_stats_daily / hourly / page_daily / dimension_daily 四张表，
+ * access_stats_daily / hourly / page_daily / dimension_daily 以及全站去重表 access_stats_global，
  * 补算前先清理当天旧结果，成功后写入 access_stats_task（DAY + SUCCESS）。
  * 只给 domain_id IS NULL 的记录补域名。
  */
 // 只加载 DataSource / JdbcTemplate / 事务自动配置，不启动业务 Bean、@MapperScan、定时任务和 Web 层
 @JdbcTest
-@ContextConfiguration(classes = AccessStatsBackfillTest.JdbcSliceConfig.class)
+@ContextConfiguration(classes = AccessStatsBackfill1Test.JdbcSliceConfig.class)
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 // @JdbcTest 默认包一层会回滚的事务，这里关掉，让每天的统计事务真实提交、支持中断后续跑
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
-class AccessStatsBackfillTest {
+class AccessStatsBackfill1Test {
     @Configuration(proxyBeanMethods = false)
     static class JdbcSliceConfig {
     }
 
-    private static final Logger log = LoggerFactory.getLogger(AccessStatsBackfillTest.class);
+    private static final Logger log = LoggerFactory.getLogger(AccessStatsBackfill1Test.class);
 
     /** 最新一天（含），从这里开始往前回填 */
     private static final LocalDate END_DAY = LocalDate.of(2026, 12, 19);
     /** 一年前同日（含）；2026-12-20 往前一年为 2025-12-20 */
-    private static final LocalDate START_DAY = LocalDate.of(2025, 12, 20);
-    /** 已成功的日期是否跳过（支持中断后续跑）；改为 false 则强制全部重算 */
+    private static final LocalDate START_DAY = LocalDate.of(2026, 11, 30);
+    /** 已成功的日期只补缺失的全站汇总（支持中断后续跑）；改为 false 则强制全部重算 */
     private static final boolean SKIP_SUCCEEDED_DAYS = true;
     /** 每天之间的暂停毫秒，本地可保持 0 */
     private static final long DAY_PAUSE_MS = 0;
@@ -75,8 +75,6 @@ class AccessStatsBackfillTest {
     private static final long LOCK_RETRY_BACKOFF_MS = 500;
 
     private static final String RANGE = " FROM access_log WHERE access_time >= ? AND access_time < ? ";
-    private static final String VALID_IP = "CASE WHEN LOWER(TRIM(ip)) NOT IN ('','unknown') THEN LOWER(TRIM(ip)) END";
-    private static final String COUNTS = ", COUNT(*), COUNT(DISTINCT " + VALID_IP + ")";
     private static final List<String> STAT_TABLES = List.of(
             "access_stats_daily", "access_stats_hourly", "access_stats_dimension_daily",
             "access_stats_page_daily");
@@ -116,7 +114,8 @@ class AccessStatsBackfillTest {
 
         for (LocalDate day = END_DAY; !day.isBefore(START_DAY); day = day.minusDays(1)) {
             index++;
-            if (SKIP_SUCCEEDED_DAYS && "SUCCESS".equals(taskStatus(jdbc, day))) {
+            Mode mode = modeFor(jdbc, day);
+            if (mode == Mode.SKIP) {
                 skippedDays++;
                 log.info("[{}/{}] {} 已成功，跳过", index, totalDays, day);
                 continue;
@@ -128,7 +127,7 @@ class AccessStatsBackfillTest {
             while (!dayDone) {
                 attempt++;
                 try {
-                    long pv = backfillDay(jdbc, tx, day);
+                    long pv = backfillDay(jdbc, tx, day, mode);
                     successDays++;
                     totalPv += pv;
                     log.info("[{}/{}] {} 完成：PV={}，耗时={}ms，成功={}，跳过={}，失败={}，JVM已用={}MB",
@@ -148,7 +147,8 @@ class AccessStatsBackfillTest {
                     failedDays++;
                     String message = shortError(ex);
                     try {
-                        finishDay(jdbc, day, LocalDateTime.now(), 0L, "FAILED", message);
+                        // 单独补全站统计失败时保留已发布的域名报表，下次仍只重试全站汇总。
+                        if (mode == Mode.FULL) finishDay(jdbc, day, LocalDateTime.now(), 0L, "FAILED", message);
                     } catch (RuntimeException finishEx) {
                         log.error("[{}/{}] {} 记录失败状态也出错：{}", index, totalDays, day, finishEx.toString());
                     }
@@ -182,12 +182,31 @@ class AccessStatsBackfillTest {
 
     // ---------------------------------------------------------------- 单日回填
 
-    private long backfillDay(JdbcTemplate jdbc, TransactionTemplate tx, LocalDate day) {
+    enum Mode { FULL, GLOBAL_ONLY, SKIP }
+
+    static Mode modeFor(JdbcTemplate jdbc, LocalDate day) {
+        if (!SKIP_SUCCEEDED_DAYS) return Mode.FULL;
+        List<Mode> modes = jdbc.query("""
+                SELECT g.stat_day FROM access_stats_task t
+                LEFT JOIN access_stats_global g ON g.stat_day=t.stat_day AND g.stat_hour=24
+                WHERE t.task_type='DAY' AND t.stat_day=? AND t.status='SUCCESS'
+                """, (rs, n) -> rs.getDate(1) == null ? Mode.GLOBAL_ONLY : Mode.SKIP, day);
+        return modes.isEmpty() ? Mode.FULL : modes.get(0);
+    }
+
+    long backfillDay(JdbcTemplate jdbc, TransactionTemplate tx, LocalDate day, Mode mode) {
+        if (mode == Mode.SKIP) return 0L;
         LocalDateTime from = day.atStartOfDay();
         LocalDateTime to = from.plusDays(1);
         LocalDateTime started = LocalDateTime.now();
-        log.info("  [{}] 开启单日事务：探测当天是否有 access_log 明细 ...", day);
         Long pv = tx.execute(status -> {
+            if (mode == Mode.GLOBAL_ONLY) {
+                long count = dailyPv(jdbc, day);
+                long ips = AccessStatsTask.aggregateGlobal(jdbc, day, count);
+                log.info("  [{}] 已补全站汇总，PV={}，独立 IP={}", day, count, ips);
+                return count;
+            }
+            log.info("  [{}] 开启单日事务：探测当天是否有 access_log 明细 ...", day);
             boolean hasRows = !jdbc.queryForList(
                     "SELECT 1 FROM access_log WHERE access_time >= ? AND access_time < ? LIMIT 1",
                     Integer.class, from, to).isEmpty();
@@ -196,15 +215,17 @@ class AccessStatsBackfillTest {
                 for (String table : STAT_TABLES) {
                     jdbc.update("DELETE FROM " + table + " WHERE stat_day = ?", day);
                 }
+                AccessStatsTask.aggregateGlobal(jdbc, day, 0L);
                 finishDay(jdbc, day, started, 0L, "SUCCESS", null);
                 log.info("  [{}] 空日处理完成", day);
                 return 0L;
             }
             log.info("  [{}] 当天有日志，开始补域名（第 1 步）...", day);
             assignDomains(jdbc, day);
-            log.info("  [{}] 补域名完成，开始聚合 4 张统计表（第 2 步）...", day);
+            log.info("  [{}] 补域名完成，开始聚合域名和全站统计（第 2 步）...", day);
             long count = aggregateDay(jdbc, day, from, to);
-            log.info("  [{}] 聚合完成（PV={}），写入 DAY 任务状态（第 3 步）...", day, count);
+            long ips = AccessStatsTask.aggregateGlobal(jdbc, day, count);
+            log.info("  [{}] 聚合完成（PV={}，全站独立 IP={}），写入 DAY 任务状态（第 3 步）...", day, count, ips);
             finishDay(jdbc, day, started, count, "SUCCESS", null);
             log.info("  [{}] 单日事务提交", day);
             return count;
@@ -253,10 +274,9 @@ class AccessStatsBackfillTest {
         }
 
         stepStart = System.nanoTime();
-        Long pv = jdbc.queryForObject(
-                "SELECT COALESCE(SUM(pv),0) FROM access_stats_daily WHERE stat_day = ?", Long.class, day);
+        long pv = dailyPv(jdbc, day);
         log.info("    [{}] 聚合 (6/6) 汇总 PV={}，耗时 {} ms", day, pv, elapsedMs(stepStart));
-        return pv == null ? 0L : pv;
+        return pv;
     }
 
     // ---------------------------------------------------------------- 补域名（domain_id IS NULL）
@@ -389,11 +409,9 @@ class AccessStatsBackfillTest {
 
     // ---------------------------------------------------------------- 任务状态与表结构
 
-    private String taskStatus(JdbcTemplate jdbc, LocalDate day) {
-        List<String> statuses = jdbc.queryForList(
-                "SELECT status FROM access_stats_task WHERE task_type = 'DAY' AND stat_day = ?",
-                String.class, day);
-        return statuses.isEmpty() ? null : statuses.get(0);
+    private long dailyPv(JdbcTemplate jdbc, LocalDate day) {
+        return jdbc.queryForObject(
+                "SELECT COALESCE(SUM(pv),0) FROM access_stats_daily WHERE stat_day = ?", Long.class, day);
     }
 
     /** 与 AccessStatsTask#finish 相同的 upsert；error_message 为空表示成功。 */
@@ -417,6 +435,15 @@ class AccessStatsBackfillTest {
                   last_seen DATETIME NOT NULL,
                   PRIMARY KEY (id),
                   UNIQUE KEY uk_domain (domain)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS access_stats_global (
+                  stat_day DATE NOT NULL,
+                  stat_hour TINYINT UNSIGNED NOT NULL,
+                  pv BIGINT NOT NULL,
+                  unique_ip BIGINT NOT NULL,
+                  PRIMARY KEY (stat_day, stat_hour)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """);
         jdbc.execute("""

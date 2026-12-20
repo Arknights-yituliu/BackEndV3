@@ -17,6 +17,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.StringReader;
 import java.nio.file.Files;
@@ -92,6 +93,7 @@ public class AccessStatsTaskTest {
         row(4, today, "/other", "B");
         jdbc.update("UPDATE access_log SET domain_id=0 WHERE id<>4");
         var mapper = session.getMapper(AccessLogMapper.class);
+        assertEquals(2L, mapper.hourly(today.atStartOfDay(), today.atTime(13, 0), AccessScope.ALL).get(0).ips());
         assertTrue(mapper.todayPages(today.atStartOfDay(), today.atTime(12, 0), AccessScope.ALL, 10).isEmpty());
         assertEquals(List.of(new Page("/page", 2, 1L, 0)),
                 mapper.todayPages(today.atStartOfDay(), today.atTime(13, 0), AccessScope.UNKNOWN, 10));
@@ -124,7 +126,10 @@ public class AccessStatsTaskTest {
         assertEquals(5, reports.dimensions(w).devices().get(0).pv());
         Window last = new Window(yesterday.atStartOfDay(), today.atStartOfDay(), pair);
         assertNull(reports.overview(last).days().get(0).ips());
-        assertNull(reports.overview(new Window(last.start(), last.end())).days().get(0).ips());
+        var all = reports.overview(new Window(last.start(), last.end()));
+        assertEquals(3L, all.days().get(0).ips());
+        assertEquals(3L, all.hours().get(0).ips());
+        assertNull(reports.overview(last).hours().get(0).ips());
         assertEquals(1, reports.overview(new Window(last.start(), last.end(), new AccessScope(List.of(a)))).days().get(0).ips());
         assertEquals(2, reports.pages(last).falling().get(0).previousPv());
         assertEquals(2L, reports.pages(last).top().get(0).ips());
@@ -137,6 +142,67 @@ public class AccessStatsTaskTest {
         assertEquals(2, legacy.getUrlDailyVisits(from, to, pair).size());
         assertEquals(3L, legacy.getUrlTotalVisits(from, to, pair).get(0).getTotalCount());
         assertNull(reports.live(pair).todayPv());
+    }
+
+    @Test
+    void backfillOnlyAddsMissingGlobalCountsAndDeduplicatesAcrossHoursAndDomains() {
+        LocalDate day = today.minusDays(1);
+        row(1, day, "/", " 2001:DB8::1 ");
+        row(2, day, "/", "2001:db8::1");
+        row(3, day, "/", "2001:db8::1");
+        row(4, day, "/", " Unknown ");
+        row(5, day, "/", " ");
+        row(6, day, "/", null);
+        row(7, today, "/", "next");
+        jdbc.update("UPDATE access_log SET domain_id=CASE WHEN id=1 THEN 0 ELSE 2 END");
+        jdbc.update("UPDATE access_log SET access_time=? WHERE id=3", day.atTime(13, 0));
+        task.summarizeYesterday(now);
+        jdbc.update("DELETE FROM access_stats_global");
+        var backfill = new AccessStatsBackfill1Test();
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(db));
+        var mode = AccessStatsBackfill1Test.modeFor(jdbc, day);
+        assertEquals(AccessStatsBackfill1Test.Mode.GLOBAL_ONLY, mode);
+        assertEquals(6L, backfill.backfillDay(jdbc, tx, day, mode));
+        assertEquals(AccessStatsBackfill1Test.Mode.SKIP, AccessStatsBackfill1Test.modeFor(jdbc, day));
+        assertEquals(1, jdbc.queryForObject("SELECT attempts FROM access_stats_task", Integer.class));
+        var all = reports.overview(new Window(day.atStartOfDay(), today.atStartOfDay()));
+        assertEquals(6L, all.days().get(0).pv());
+        assertEquals(1L, all.days().get(0).ips());
+        assertEquals(1L, all.hours().get(0).ips());
+        assertEquals(1L, all.hours().get(1).ips());
+        var explicit = reports.overview(new Window(day.atStartOfDay(), today.atStartOfDay(),
+                new AccessScope(List.of(0L, 2L))));
+        assertEquals(all, explicit);
+    }
+
+    @Test
+    void emptyDayBackfillPublishesOneZeroAndCanBeSkipped() {
+        LocalDate day = today.minusDays(1);
+        var backfill = new AccessStatsBackfill1Test();
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(db));
+        var mode = AccessStatsBackfill1Test.modeFor(jdbc, day);
+        assertEquals(AccessStatsBackfill1Test.Mode.FULL, mode);
+        assertEquals(0L, backfill.backfillDay(jdbc, tx, day, mode));
+        assertEquals(List.of(24), jdbc.queryForList("SELECT stat_hour FROM access_stats_global", Integer.class));
+        assertEquals(0L, jdbc.queryForObject("SELECT unique_ip FROM access_stats_global", Long.class));
+        assertEquals(AccessStatsBackfill1Test.Mode.SKIP, AccessStatsBackfill1Test.modeFor(jdbc, day));
+        assertTrue(reports.overview(new Window(day.atStartOfDay(), today.atStartOfDay())).missingDays().isEmpty());
+    }
+
+    @Test
+    void incompleteLogsCannotReplacePublishedStatsWithZeroes() {
+        LocalDate day = today.minusDays(1);
+        row(1, day, "/", "A");
+        task.summarizeYesterday(now);
+        jdbc.update("DELETE FROM access_stats_global");
+        jdbc.update("DELETE FROM access_log");
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(db));
+        var backfill = new AccessStatsBackfill1Test();
+        assertThrows(IllegalStateException.class, () -> backfill.backfillDay(jdbc, tx, day,
+                AccessStatsBackfill1Test.modeFor(jdbc, day)));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM access_stats_global", Integer.class));
+        assertEquals(1L, jdbc.queryForObject("SELECT pv FROM access_stats_daily", Long.class));
+        assertEquals(AccessStatsBackfill1Test.Mode.GLOBAL_ONLY, AccessStatsBackfill1Test.modeFor(jdbc, day));
     }
 
     @Test

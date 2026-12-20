@@ -36,7 +36,7 @@ import static org.junit.jupiter.api.Assertions.fail;
  * <p>用法：把当前激活的配置文件切到 dev（测试只加载 JDBC 测试切片，复用其数据源，不启动整个应用），
  * 然后直接运行本类的 {@link #mergeAccessLogCopy1IntoAccessLog()}。
  *
- * <p>规则与 todo/access_log_copy1_merge.sql 保持一致：
+ * <p>合并规则
  * <ul>
  *   <li>源 ID 映射为 {@code -1 - 原ID}，与主表正数雪花 ID 区分，不改源表、不覆盖主表；</li>
  *   <li>站点固定为 ef.yituliu.cn，自动登记到 access_domain；URL 主机不属于 ef.yituliu.cn 的记录
@@ -66,9 +66,9 @@ class AccessLogCopy1MergeTest {
     private static final String STATE_TABLE = "access_log_copy1_merge_state";
     private static final String SITE_HOST = "ef.yituliu.cn";
 
-    /** 每批写入行数，本地测试可比线上脚本更大以减少提交次数 */
+    /** 每批写入行数 */
     private static final int BATCH_SIZE = 10000;
-    /** 批次间暂停毫秒，本地可设为 0；线上低峰脚本原值为 100 */
+    /** 批次间暂停毫秒 */
     private static final long PAUSE_MS = 0;
     /** 合并完成后是否把源数据涉及日期重置为待汇总；仅合并数据不想触发统计重算可设为 false */
     private static final boolean RESET_STATS_TASKS = true;
@@ -281,16 +281,13 @@ class AccessLogCopy1MergeTest {
     }
 
     /**
-     * 补齐部署计划 access_domain_upgrade.sql 中 access_log 的 4 个复合索引。
-     * 与升级 SQL 一样按列顺序前缀检查，已存在同前缀索引则跳过。
+     * 仅补齐全站和按域名查询的时间范围索引，已存在同前缀索引则跳过。
      */
     private void ensureTargetIndexes(JdbcTemplate jdbc) {
         record IndexDef(String name, String columns, String prefix) {}
         List<IndexDef> defs = List.of(
                 new IndexDef("idx_access_time_ip", "access_time, ip", "access_time,ip,"),
-                new IndexDef("idx_ip_access_time", "ip, access_time", "ip,access_time,"),
-                new IndexDef("idx_domain_time_ip", "domain_id, access_time, ip", "domain_id,access_time,ip,"),
-                new IndexDef("idx_domain_ip_time", "domain_id, ip, access_time", "domain_id,ip,access_time,"));
+                new IndexDef("idx_domain_time_ip", "domain_id, access_time, ip", "domain_id,access_time,ip,"));
         List<String> existing = jdbc.query("""
                 SELECT GROUP_CONCAT(column_name ORDER BY seq_in_index)
                 FROM information_schema.statistics

@@ -55,7 +55,7 @@ class AccessTodayCacheTest {
         var reports = new AccessReportService(mapper, cache);
         var day = start.toLocalDate();
         var w = new Window(start.minusDays(6), now);
-        when(mapper.hourly(start, hour, ALL)).thenReturn(List.of(new Hour(day, 14, 11)));
+        when(mapper.hourly(start, hour, ALL)).thenReturn(List.of(new Hour(day, 14, 11, 4L)));
         when(mapper.todayPages(start, hour, ALL, 1025)).thenReturn(List.of(new Page("/today", 11, 3L, 0)));
         when(mapper.todayDistribution(start, hour, "device", ALL)).thenReturn(List.of(new Bucket("mobile", 11)));
         when(mapper.countUniqueVisitors(start, hour, ALL)).thenReturn(4L);
@@ -80,6 +80,7 @@ class AccessTodayCacheTest {
         }).when(mapper).pages(eq(day.minusDays(6)), eq(day), eq(day.minusDays(13)), eq(ALL), any());
         var overview = reports.overview(w);
         assertEquals(31, overview.days().stream().mapToLong(Daily::pv).sum());
+        assertEquals(4L, overview.hours().get(0).ips());
         assertEquals(hour, overview.asOf());
         assertEquals(31, reports.dimensions(w).devices().get(0).pv());
         var pages = reports.pages(w);
